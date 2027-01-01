@@ -1,16 +1,15 @@
+// Package conflictident provides an analyzer that finds identifiers declared
+// in a function that hide an import or a package scope identifier.
 package conflictident
 
 import (
 	"go/ast"
-	"go/token"
+	"go/types"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"golang.org/x/tools/go/analysis"
-	"golang.org/x/tools/go/analysis/passes/inspect"
-	"golang.org/x/tools/go/ast/inspector"
 )
 
 // Analyzer is analysis.Analyzer settings for conflictident
@@ -18,164 +17,83 @@ var Analyzer = &analysis.Analyzer{
 	Name: "conflictident",
 	Doc:  Doc,
 	Run:  run,
-	Requires: []*analysis.Analyzer{
-		inspect.Analyzer,
-	},
 }
 
 // Doc is description for the CLI
 const Doc = "conflictident is linter that discover conflicts ident"
 
-func run(pass *analysis.Pass) (interface{}, error) {
-	inspect := pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
-
-	//inspect.Preorder(nil, func(n ast.Node) {
-	//	fmt.Printf("%T %+v\n", n, n)
-	//})
-
-	nodeFilter := []ast.Node{
-		(*ast.File)(nil),
-		(*ast.TypeSpec)(nil),
-		(*ast.ValueSpec)(nil),
-		(*ast.FuncDecl)(nil),
-		(*ast.AssignStmt)(nil),
-		(*ast.ImportSpec)(nil),
-		(*ast.SelectorExpr)(nil),
-		(*ast.CompositeLit)(nil),
-		(*ast.CallExpr)(nil),
-		(*ast.ReturnStmt)(nil),
-		(*ast.ExprStmt)(nil),
-		(*ast.BinaryExpr)(nil),
-		(*ast.Field)(nil),
-		(*ast.Ident)(nil),
-	}
-
-	imports := map[string]string{}
-	for _, imp := range pass.Pkg.Imports() {
-		imports[imp.Path()] = imp.Name()
-	}
-
-	pkgScopeIdent := map[string]ast.Node{}
-	fileScopeIdent := map[token.Pos]map[string]ast.Node{}
-	scopeIdent := map[token.Pos]map[string]ast.Node{}
-	inspect.WithStack(nodeFilter, func(n ast.Node, push bool, stack []ast.Node) bool {
-		switch n := n.(type) {
-		case *ast.File:
-			fileScopeIdent[n.Pos()] = map[string]ast.Node{}
-			for _, imp := range n.Imports {
-				if imp.Name != nil && imp.Name.Name != "_" {
-					fileScopeIdent[n.Pos()][imp.Name.Name] = imp
-				} else {
-					v, _ := strconv.Unquote(imp.Path.Value)
-					if v != "_" {
-						fileScopeIdent[n.Pos()][imports[v]] = imp
-					}
-				}
-			}
-			return true
-		case *ast.FuncDecl:
-			if _, ok := scopeIdent[n.Pos()]; !ok {
-				scopeIdent[n.Pos()] = map[string]ast.Node{}
-			}
-			// receiver
-			if n.Recv != nil {
-				for _, field := range n.Recv.List {
-					for _, name := range field.Names {
-						scopeIdent[n.Pos()][name.Name] = name
-					}
-				}
-			}
-			// arguments
-			for _, field := range n.Type.Params.List {
-				for _, name := range field.Names {
-					scopeIdent[n.Pos()][name.Name] = name
-				}
-			}
-			return true
-		case *ast.TypeSpec:
-			dependIdent(n.Name, stack, pkgScopeIdent, scopeIdent)
-			return false
-		case *ast.ValueSpec:
-			for _, name := range n.Names {
-				dependIdent(name, stack, pkgScopeIdent, scopeIdent)
-			}
-			return false
-		case *ast.AssignStmt:
-			if n.Tok != token.DEFINE {
-				return false
-			}
-			for _, expr := range n.Lhs {
-				if idt, ok := expr.(*ast.Ident); ok {
-					dependIdent(idt, stack, pkgScopeIdent, scopeIdent)
-				}
-			}
-		case
-			*ast.CallExpr,
-			*ast.ImportSpec,
-			*ast.SelectorExpr,
-			*ast.Field,
-			*ast.ReturnStmt,
-			*ast.ExprStmt,
-			*ast.CompositeLit:
-			return false
-		case *ast.Ident:
-			if !push {
-				return false
-			}
-			switch stack[len(stack)-2].(type) {
-			case *ast.FuncDecl, *ast.CaseClause, *ast.IfStmt, *ast.BinaryExpr:
-				return false
-			}
-			dependIdent(n, stack, pkgScopeIdent, scopeIdent)
-			return false
-		}
-		return false
-	})
-
-	delete(pkgScopeIdent, pass.Pkg.Name())
-
+func run(pass *analysis.Pass) (any, error) {
 	dir, err := os.Getwd()
 	if err != nil {
 		dir = ""
 	}
-	for _, idents := range scopeIdent {
-		for name, ident := range idents {
-			var hasConflict bool
-			var conflictPos token.Pos
-			if pkgIdent, ok := pkgScopeIdent[name]; ok {
-				hasConflict = true
-				conflictPos = pkgIdent.Pos()
+	for _, file := range pass.Files {
+		fileScope := pass.TypesInfo.Scopes[file]
+		check := func(ident *ast.Ident) {
+			if ident.Name == "_" {
+				return
 			}
-			f := pass.Fset.File(ident.Pos())
-			if fileIdent, ok := fileScopeIdent[f.Pos(0)][name]; ok {
-				hasConflict = true
-				conflictPos = fileIdent.Pos()
+			hidden := lookup(pass.Pkg.Scope(), fileScope, ident.Name)
+			if hidden == nil {
+				return
 			}
-			if hasConflict {
-				pos := pass.Fset.Position(conflictPos)
-				pos.Filename = strings.TrimPrefix(pos.Filename, dir+string(filepath.Separator))
-				pass.Reportf(
-					ident.Pos(),
-					"conflict identifier name of '%s' by %s.",
-					name,
-					pos,
-				)
-			}
+			pos := pass.Fset.Position(hidden.Pos())
+			pos.Filename = strings.TrimPrefix(pos.Filename, dir+string(filepath.Separator))
+			pass.Reportf(ident.Pos(), "conflict identifier name of '%s' by %s.", ident.Name, pos)
 		}
-	}
 
+		// Signatures that have a body. Parameter names in other signatures, such
+		// as an interface method or a func type, hide nothing.
+		signatures := map[*ast.FuncType]bool{}
+		ast.Inspect(file, func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.FuncDecl:
+				signatures[n.Type] = true
+			case *ast.FuncLit:
+				signatures[n.Type] = true
+			case *ast.FuncType:
+				return signatures[n]
+			case *ast.TypeSwitchStmt:
+				// The type checker has no single object for v in "switch v := x.(type)".
+				if assign, ok := n.Assign.(*ast.AssignStmt); ok {
+					if ident, ok := assign.Lhs[0].(*ast.Ident); ok {
+						check(ident)
+					}
+				}
+			case *ast.Ident:
+				if isLocal(pass.TypesInfo.Defs[n], pass.Pkg.Scope()) {
+					check(n)
+				}
+			}
+			return true
+		})
+	}
 	return nil, nil
 }
 
-func dependIdent(n *ast.Ident, stack []ast.Node, pkgScopeIdent map[string]ast.Node, scopeIdent map[token.Pos]map[string]ast.Node) {
-	for i := len(stack) - 1; i >= 0; i-- {
-		pn := stack[i]
-		switch pnt := pn.(type) {
-		case *ast.File:
-			pkgScopeIdent[n.Name] = n
-		case *ast.FuncDecl:
-			scopeIdent[pnt.Pos()][n.Name] = n
-			return
-		}
+// isLocal reports whether obj is declared in a function. Fields and methods
+// have no parent scope, and labels have their own name space.
+func isLocal(obj types.Object, pkgScope *types.Scope) bool {
+	if obj == nil || obj.Parent() == nil || obj.Parent() == pkgScope {
+		return false
+	}
+	switch obj.(type) {
+	case *types.PkgName, *types.Label:
+		return false
+	}
+	return true
+}
+
+// lookup returns the import or the package scope identifier of the name.
+// Functions are not reported.
+func lookup(pkgScope, fileScope *types.Scope, name string) types.Object {
+	if obj, ok := fileScope.Lookup(name).(*types.PkgName); ok {
+		return obj
+	}
+	switch obj := pkgScope.Lookup(name).(type) {
+	case nil, *types.Func:
+		return nil
+	default:
+		return obj
 	}
 }
