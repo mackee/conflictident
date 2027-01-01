@@ -46,3 +46,8 @@ func TestConst(t *testing.T) {
 	testdata := analysistest.TestData()
 	analysistest.Run(t, testdata, conflictident.Analyzer, "consttest")
 }
+
+func TestModern(t *testing.T) {
+	testdata := analysistest.TestData()
+	analysistest.Run(t, testdata, conflictident.Analyzer, "modern")
+}
